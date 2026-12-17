@@ -187,7 +187,7 @@ def test_recall_graph_gate_requires_every_b4_batch_to_replay() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-@pytest.mark.parametrize("count", [5, 6, 7])  # type: ignore[misc]
+@pytest.mark.parametrize("count", [4, 5, 6, 7])  # type: ignore[misc]
 @pytest.mark.parametrize("tail_mode", ["full", "piecewise", "none"])  # type: ignore[misc]
 def test_recall_counts_tail_predictions_but_gates_only_b4(
     monkeypatch: pytest.MonkeyPatch, count: int, tail_mode: str
@@ -230,7 +230,7 @@ def test_recall_counts_tail_predictions_but_gates_only_b4(
     samples, diagnostics, _, graph = infer_recall_task(
         llm, None, item, None, 4, diagnostics_enabled=True
     )
-    assert batch_sizes == {5: [4, 1], 6: [4, 2], 7: [4, 2, 1]}[count]
+    assert batch_sizes == {4: [4], 5: [4, 1], 6: [4, 2], 7: [4, 2, 1]}[count]
     assert list(samples) == list(range(count))
     assert [sample["generations"] for sample in samples.values()] == [
         [f"prediction-{i}"] for i in range(count)
@@ -242,6 +242,17 @@ def test_recall_counts_tail_predictions_but_gates_only_b4(
         "fallback:4:piecewise": 0,
         "fallback:4:none": 0,
     }
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("count", [1, 2, 3])  # type: ignore[misc]
+def test_recall_rejects_tail_only_before_inference(count: int) -> None:
+    llm = Mock()
+    item = {"batches": list(batch_ranges(count, 4))}
+    with pytest.raises(ValueError, match="at least one full B=4 batch"):
+        infer_recall_task(llm, None, item, None, 4, diagnostics_enabled=False)
+    llm.llm_engine.collective_rpc.assert_not_called()
+    llm.beam_search.assert_not_called()
 
 
 @pytest.mark.l1  # type: ignore[misc]
@@ -257,11 +268,6 @@ def test_recall_rejects_full_batch_after_tail() -> None:
 @pytest.mark.l1  # type: ignore[misc]
 def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> None:
     from vllm_gr.config import gr_config_from_mapping
-    from vllm_gr.v1.worker.cuda.v1.prefill_capture_plan import plan_prefill_capture
-    from vllm_gr.v1.worker.prefill_graph_common import (
-        get_default_buckets,
-        get_prefill_graph_capture_num_reqs,
-    )
 
     baseline_path = get_baseline_path("beam_v1_recall.json")
     profile = json.loads(baseline_path.read_text(encoding="utf-8"))["graph_profile"]
@@ -278,29 +284,21 @@ def test_recall_gr_config_preserves_calibrated_b4_capture(tmp_path: Path) -> Non
     artifact = tmp_path / "catalog.safetensors"
     options = recall_gr_config(
         beam_width=128,
-        batch_size=4,
+        batch_sizes=[1, 2, 4],
         buckets=buckets,
         artifact=artifact,
         artifact_digest="sha256:" + "a" * 64,
         tokenizer_digest="sha256:" + "b" * 64,
     )
     config = gr_config_from_mapping({"gr": options, "attention-config": {"backend": "CUSTOM"}})
+    assert config.deployment.beam_batch_sizes == (1, 2, 4)
     assert config.deployment.candidate_width == config.deployment.beam_width == (128, 128, 128)
     assert str(config.deployment.prefill_kv_bound) == profile["prefill_kv_bound"]
+    assert config.deployment.prefill_token_buckets == tuple(buckets)
+    assert config.deployment.prefill_token_buckets[-1] >= token_budget
     assert config.constraint_config.table is not None
     assert config.constraint_config.table.path == str(artifact)
     assert config.constraint_config.table.max_top_k == 128
-    host = SimpleNamespace(additional_config={"vllm_gr": {"gr": options}})
-    captures = plan_prefill_capture(
-        get_default_buckets(host),
-        get_prefill_graph_capture_num_reqs(host),
-        max_num_seqs=128,
-        max_num_batched_tokens=token_budget,
-        max_model_len=8192,
-        total_token_buckets=True,
-    )
-    assert captures[token_budget] == (4,)
-    assert set(captures.values()) == {(4,)}
 
 
 pytestmark = pytest.mark.cpu_test

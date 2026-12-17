@@ -32,10 +32,9 @@ Native output bookkeeping completes after submission and before pending state
 is cleared. An asynchronous consumer keeps its owner alive until it consumes
 the output. Retirement removes all native request IDs in the batch.
 
-### Decode storage by model runner
+### Decode storage
 
-ModelRunner V1 uses stage-owned inputs and can capture Decode against
-replacement buffers. ModelRunner V2 uses views of fixed worker-owned Decode
+ModelRunner V2 uses views of fixed worker-owned Decode
 storage and prepares configured batch shapes at startup. Changing the logical
 batch size selects a compatible graph or eager execution. An unsupported
 capture can fall back per shape after cleanup and a device-health check. Losing
@@ -44,9 +43,8 @@ buckets have a separate [capture policy](../feature/cuda_decode_attention.md#dec
 
 ## Resource lifetime
 
-V2 Decode replay checks the captured model, context and input storage; V1
-replay checks the context and the exact batch, width and prefix-bucket
-signature. Reload and shutdown require dispatch and output-consumer drain
+V2 Decode replay checks the captured model, context and input storage.
+Reload and shutdown require dispatch and output-consumer drain
 before they invalidate the Prefill and Decode bindings; a live borrower is
 rejected. A subsequent capture uses fresh output storage.
 `profile_cudagraph_memory` re-runs the GR capture plan and closes the V2
@@ -66,13 +64,12 @@ The V2 runner also has these limits:
   prefix_length_bucket)` geometry for the runtime generation; replay of a
   refused geometry stays eager for the rest of that generation.
 
-<a id="v1-compatibility-boundary"></a>
-
 ## Configuration and limits
 
 Use the shared [Beam admission contract](../feature/beam_batch_execution.md#validation-boundaries)
 and [CUDA Prefill capture requirements](../feature/cuda_prefill_graph.md#capture-shape-selection).
-Select the runner through the [ModelRunner setting](../../configuration/README.md#modelrunner-selection).
+The entry points use this runner without a setting; see the
+[ModelRunner selection](../../configuration/README.md#modelrunner-selection).
 
 ## Validation
 

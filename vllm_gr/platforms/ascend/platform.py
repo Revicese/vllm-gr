@@ -10,13 +10,13 @@ from typing import TYPE_CHECKING
 from vllm_ascend.platform import NPUPlatform
 
 from ..interface import GRPlatform
+from . import ASCEND_KV_BLOCK_SIZE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
 
     from vllm_gr.v1.core.user_kv_cache import UserKVGraphPolicy
-    from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
 
 
 class AscendGRPlatform(GRPlatform, NPUPlatform):
@@ -46,7 +46,7 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         return {**self.check_environment(), **check_fla_runtime()}
 
     def prepare_gr_engine(self) -> int:
-        from .spawn_patch import apply_npu_spawn_patch
+        from vllm_gr.platforms.npu.spawn_patch import apply_npu_spawn_patch
 
         spawn_count = int(apply_npu_spawn_patch())
         from vllm.v1.engine.core import EngineCoreProc
@@ -65,7 +65,7 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         if not getattr(cache, "user_specified_block_size", False) and not getattr(
             model, "is_hybrid", False
         ):
-            cache.block_size = 128
+            cache.block_size = ASCEND_KV_BLOCK_SIZE
         from vllm_gr.config import GRAttentionBackend, GRConfig
 
         gr = GRConfig.from_vllm_config(config)
@@ -102,11 +102,6 @@ class AscendGRPlatform(GRPlatform, NPUPlatform):
         from .admission import validate_npu_device_config
 
         validate_npu_device_config(GRConfig.from_vllm_config(config), request)
-
-    def get_v1_prefill_graph_runner_cls(self) -> type[BasePrefillGraphRunner]:
-        from vllm_gr.v1.worker.npu.npu_prefill_graph_runner import NPUPrefillGraphRunner
-
-        return NPUPrefillGraphRunner
 
     def validate_user_kv_startup(self, config: VllmConfig) -> None:
         from .user_kv import validate_ascend_user_kv_startup

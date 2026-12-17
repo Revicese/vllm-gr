@@ -156,6 +156,21 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
                 f"{test_file.relative_to(root)}: cannot inspect baseline references: {error}"
             )
             continue
+        constants: dict[str, str] = {}
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign):
+                targets = statement.targets
+                value = statement.value
+            elif isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+                value = statement.value
+            else:
+                continue
+            if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = value.value
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -165,17 +180,18 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
             )
             if function_name != "get_baseline_path":
                 continue
-            if (
-                not node.args
-                or not isinstance(node.args[0], ast.Constant)
-                or not isinstance(node.args[0].value, str)
-            ):
+            filename_node = node.args[0] if node.args else None
+            if isinstance(filename_node, ast.Constant) and isinstance(filename_node.value, str):
+                filename = filename_node.value
+            elif isinstance(filename_node, ast.Name) and filename_node.id in constants:
+                filename = constants[filename_node.id]
+            else:
                 errors.append(
                     f"{test_file.relative_to(root)}:{node.lineno}: "
-                    "get_baseline_path must use a literal filename for static validation"
+                    "get_baseline_path must use a literal filename or module-level string "
+                    "constant for static validation"
                 )
                 continue
-            filename = node.args[0].value
             baseline = (baseline_dir / filename).resolve()
             if not baseline.is_relative_to(baseline_dir.resolve()) or not baseline.is_file():
                 errors.append(

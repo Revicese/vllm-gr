@@ -8,6 +8,9 @@ pre_upgrade_baseline:
 current_runtime:
   cuda:
     vllm: 0.34.0
+  # ROCm owns no hooks: it selects the CUDA Worker, so the cuda-owned hooks run there too.
+  rocm:
+    vllm: 0.34.0
   npu:
     vllm: 0.34.0
     vllm_ascend: 0.34.0rc1
@@ -18,7 +21,9 @@ patches:
   owner: vllm_gr/plugin.py
   installer: vllm_gr.platforms.install_gr_platform_on_worker (attention seam in GR Worker processes)
     and vllm_gr.plugin.register (runtime patch plan in every process)
-  activation: GR Worker construction installs the discovered platform as that worker process's current_platform,
+  activation: External GR platform entry points are filtered by native VLLM_PLUGINS before loading or
+    probing, retaining distribution origins and ambiguity checks. GR Worker construction installs the
+    discovered platform as that worker process's current_platform,
     so vLLM's native selector consults GRPlatform.get_attn_backend_cls, and writes the engine's Beam intent
     into attention_config.backend. That field is part of the selector cache key. CUSTOM is also vLLM's slot
     for separately registered native backends, so the override answers CUSTOM with the Beam backend only
@@ -31,8 +36,9 @@ patches:
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_plugin_exposes_simple_per_patch_status
   - tests/platforms/test_platform_attention_seam.py
-  - tests/integration/test_ascend_attention_backend.py
+  - tests/integration/test_attention_backend_npu.py
   - tests/v1/attention/test_attention_backend_custom.py
+  - tests/v1/attention/test_attention_backend_custom_npu.py
   - tests/platforms/test_runtime_wiring.py
   - tests/platforms/test_platform_plugins.py
   - tests/platforms/test_import_isolation.py::test_cuda_plugin_initialization_does_not_import_ascend
@@ -227,8 +233,8 @@ patches:
 - id: GR-PATCH-016
   scope: backend
   backend_id: ascend
-  owner: vllm_gr/platforms/ascend/spawn_patch.py
-  installer: vllm_gr.platforms.ascend.spawn_patch.apply_npu_spawn_patch
+  owner: vllm_gr/platforms/npu/spawn_patch.py
+  installer: vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch
   activation: the selected Ascend integration installs or repairs spawn protection before importing the native worker
   validator_or_test:
   - tests/patch/test_patch_initialization.py::test_npu_spawn_patch_wraps_upstream_force_spawn_and_both_bindings
@@ -252,7 +258,7 @@ patches:
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_preserves_engine_identity_and_gr_config
   - tests/v1/test_compat_npu.py::test_ascend_config_filter_restores_mapping_on_native_failure
   - tests/v1/test_compat_npu.py::test_ascend_entry_installs_filter_before_delegating
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   - tests/v1/test_compat_npu.py::test_config_binding_recheck_preserves_unrelated_overrides
   process_roles:
   - main
@@ -271,8 +277,8 @@ patches:
   activation: AscendGRModelRunner.initialize_kv_cache before native KV allocation when Beam execution is enabled;
     exact AscendBeamAttentionImpl layers only
   validator_or_test:
-  - tests/platforms/test_ascend_worker.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
-  - tests/platforms/test_ascend_worker.py::test_ascend_subclass_preserves_initialization_order_and_native_class
+  - tests/platforms/test_worker_npu.py::test_ascend_v2_kv_policy_requests_contiguous_pages_for_beam_only
+  - tests/platforms/test_worker_npu.py::test_ascend_subclass_preserves_initialization_order_and_native_class
   process_roles:
   - npu_worker
   target: vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache
@@ -280,6 +286,23 @@ patches:
   contract: npu-contiguous-prefix-kv-allocation
   removal_condition: Ascend exposes a backend contiguous-KV capability covering GR xllm without a native policy
     bridge
+- id: GR-PATCH-023
+  scope: backend
+  backend_id: ascend
+  owner: vllm_gr/platforms/npu/runtime.py
+  installer: vllm_gr.platforms.npu.runtime.install_npu_allocator_compat
+  activation: Ascend GR runtime initialization and Ascend Worker device initialization
+  validator_or_test:
+  - tests/ascend/test_native_contract.py::test_npu_allocator_cleanup_compat_is_device_scoped_and_idempotent
+  - tests/ascend/test_installed_gr_runtime.py::test_installed_onerec_gr_runtime
+  process_roles:
+  - main
+  - engine_core
+  - worker
+  target: torch.accelerator.empty_cache on the selected NPU allocator
+  risk: medium
+  contract: native-ascend-allocator-cleanup
+  removal_condition: TorchNPU implements the native torch.accelerator DeviceAllocator contract
 retired_patches:
 - id: GR-PATCH-012
   historical_target: AscendGRWorker weight-update methods and the loaded model LogitsProcessor instance
@@ -326,6 +349,7 @@ retired_patches:
   - tests/v1/core/test_gr_plain_hash_chain.py::test_native_prefix_hashes_match_frontend_and_incremental_paths
 - id: GR-PATCH-023
   historical_target: vllm_ascend.worker.model_runner_v1.NPUModelRunner._may_reorder_batch
-  reason: Ascend V2 builds Beam logits and Decode prefix tables in logical session order.
+  reason: Ascend V2 owns Beam input ordering and retires native request slots only after validating the control frame.
   replacement_coverage:
   - tests/v1/worker/test_ascend_v2_execution_capacity.py::test_mixed_prefix_hits_keep_v2_beam_rows_in_session_order
+  - tests/v1/worker/test_ascend_v2_retirement_npu.py

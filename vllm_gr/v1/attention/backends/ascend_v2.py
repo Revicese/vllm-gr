@@ -48,6 +48,12 @@ def create_causal_mask(device: torch.device) -> torch.Tensor:
 
 
 class AscendBeamAttentionBackend(AscendAttentionBackend):
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        # Beam uses its own FIA/cascade or XAttention execution; the vendor's
+        # batch-invariance guarantee does not cover these paths.
+        return False
+
     @staticmethod
     def get_impl_cls() -> type[AscendBeamAttentionImpl]:
         return AscendBeamAttentionImpl
@@ -104,7 +110,7 @@ class AscendBeamAttentionImpl(AscendAttentionBackendImpl):
 
         self.decode_mode = engine_mode(get_current_vllm_config_or_none())
         module = "xattention" if self.decode_mode == "xllm" else "cascade"
-        self._ops = import_module(f"vllm_gr.v1.worker.npu.v2.ops.{module}")
+        self._ops = import_module(f"vllm_gr.v1.attention.backends.ascend.{module}")
         if not self._ops.is_available():
             raise RuntimeError("The configured Ascend Beam attention implementation is unavailable")
 

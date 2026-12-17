@@ -9,7 +9,6 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_gr.constraints.backend import ConstraintMetadata
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
-from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -19,6 +18,7 @@ from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_OUTPUT_ATTR,
     GR_RETIRE_RESULT_ATTR,
     GR_STAGE_OUTPUT_ATTR,
+    GRRetireMetadata,
     GRRetireResult,
     GRStageKind,
     validate_dispatch_session,
@@ -28,7 +28,7 @@ from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.worker.model_runner_contracts import UserKVGraphReplayRejected
 
 from .async_output import AscendAsyncBeamOutput, attach_stage_receipt
-from .beam_state import PackedSuffixKV, advance_beams
+from .beam_state import PackedSuffixKV, advance_beams, advance_beams_xllm
 from .candidates import (
     StageProjection,
     build_sid_stage_vocab,
@@ -151,7 +151,10 @@ class AscendBeamExecution:
         )
 
     def execute(self, frame):
-        from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+        from vllm_gr.constraints.versioned_table import (
+            VersionedConstraintTable,
+            current_backend,
+        )
 
         if self._failed:
             raise RuntimeError("Failed GR stage requires retirement")
@@ -159,7 +162,11 @@ class AscendBeamExecution:
             raise RuntimeError("GR terminal output must be consumed before a new stage")
         if self.pending is not None:
             raise RuntimeError("GR sample must consume the previous stage")
-        session = self.session or validate_dispatch_session(frame)
+        session = self.session
+        if session is None:
+            backend = current_backend(self.constraint_backend)
+            trie_count = backend.info.table_metadata.trie_count if backend is not None else 1
+            session = validate_dispatch_session(frame, trie_count=trie_count)
         (metadata,) = validate_dispatch_step(frame, session, previous=self.previous)
         view = BeamBatchExecutionView.from_stage_metadata(metadata)
         if self.session is None:
@@ -172,7 +179,7 @@ class AscendBeamExecution:
             # EngineCore can have already issued work for the same owner.
             # Acknowledge its stages in order without submitting device work.
             self.pending = metadata, view, None
-            return None
+            return
         try:
             if metadata.kind is GRStageKind.PREFILL:
                 if metadata.session_init is None:
@@ -202,7 +209,7 @@ class AscendBeamExecution:
             else:
                 logits = self._decode(frame, metadata, view)
             self.pending = metadata, view, logits
-            return None
+            return
         except UserKVGraphReplayRejected as error:
             self._rejected_stage = (
                 metadata.dispatch_id,
@@ -214,7 +221,7 @@ class AscendBeamExecution:
                 ),
             )
             self.pending = metadata, view, None
-            return None
+            return
         except BaseException:
             self._failed = True
             raise
@@ -307,9 +314,13 @@ class AscendBeamExecution:
                 steps = graph.steps
             self.suffix = self._suffix_bank(batch, width, steps)
             self.suffix.reset()
-        if not metadata.is_last_stage and view.output_width == width:
-            if self._suffix_scratch is None:
-                self._suffix_scratch = self.suffix.new_scratch()
+        if (
+            not self.gr_config.npu_xllm_beam_decision
+            and not metadata.is_last_stage
+            and view.output_width == width
+            and self._suffix_scratch is None
+        ):
+            self._suffix_scratch = self.suffix.new_scratch()
         rows = tuple(
             states[req_id].block_ids[: (prompt_len + cache.block_size - 1) // cache.block_size]
             for req_id, prompt_len in zip(view.request_ids, view.num_prompt_tokens_by_request)
@@ -326,6 +337,8 @@ class AscendBeamExecution:
             step_tensor = self._decode_step_tensor
             assert self._beam_slots is not None
             beam_slots = self._beam_slots[:batch]
+        from vllm_gr.v1.attention.backends.ascend_v2 import BeamDecodeMetadata
+
         attn = BeamDecodeMetadata(
             table,
             self._prefix_lens,
@@ -405,7 +418,80 @@ class AscendBeamExecution:
                 workspace=self.runner.candidate_workspace,
             )
 
-        self.beams, parents = advance_beams(
+        self.beams = self._advance(metadata, view, candidates)
+        self.previous = metadata
+        output = _logical_output(view.request_ids)
+        if metadata.is_last_stage:
+            return self._terminal(metadata, view, output)
+        return attach_stage_receipt(output, metadata)
+
+    def _xllm_result_width(self, metadata, view, candidates) -> int | None:
+        if (
+            not self.gr_config.npu_xllm_beam_decision
+            or metadata.kind is not GRStageKind.DECODE
+            or self._beam_slots is None
+            or engine_mode(self.runner.vllm_config) != "xllm"
+            or candidates.token_ids.device.type != "npu"
+            or candidates.token_ids.dtype != torch.int32
+            or candidates.logprobs.dtype != torch.float32
+            or view.per_parent_beam_widths is not None
+            or any(width != view.beam_width for width in view.dynamic_beam_widths or ())
+            or view.input_width != view.output_width
+            or view.input_width % 8
+        ):
+            return None
+
+        from vllm_gr.ops.npu._xllm_loader import has_op
+
+        if metadata.is_last_stage:
+            # Stop-aware packing examines every retained path before truncating.
+            result_width = (
+                view.output_width
+                if self._stop_aware(metadata)
+                else min(metadata.output_options.num_return_sequences, view.output_width)
+            )
+            if (
+                result_width % 32 == 0
+                and view.candidate_top_k % 8 == 0
+                # xLLM copies all candidates into a merge buffer of size 2 * result_width.
+                and view.candidate_top_k <= 2 * result_width
+                and has_op("beam_search_rec_final_select")
+            ):
+                return result_width
+        elif (
+            view.input_width <= 128  # Wider middle-step shapes need device validation.
+            and view.candidate_top_k == view.input_width
+            and self.suffix is not None
+            and self.suffix.storage.dtype == torch.bfloat16
+            and has_op("beam_search_group")
+            and has_op("select_unshared_kv")
+        ):
+            storage = self.suffix.storage
+            kv_heads, suffix_slots, head_size = storage.shape[-3:]
+            buffer_bytes = 95 * 1024  # Pinned select_unshared_kv UB capacity per K/V plane.
+            head_bytes = head_size * storage.element_size()
+            # The vendor tiler ignores the suffix axis when choosing its head chunk.
+            copy_heads = min(kv_heads, buffer_bytes // head_bytes)
+            if copy_heads and copy_heads * suffix_slots * head_bytes <= buffer_bytes:
+                return view.output_width
+        return None
+
+    def _advance(self, metadata, view, candidates):
+        result_width = self._xllm_result_width(metadata, view, candidates)
+        if result_width is not None:
+            assert self.beams is not None and self._beam_slots is not None
+            return advance_beams_xllm(
+                self.beams,
+                candidates.token_ids,
+                candidates.logprobs,
+                candidates.valid_mask,
+                result_width=result_width,
+                workspace=self.runner.beam_workspace,
+                kv_slots=self._beam_slots[: view.batch_size],
+                suffix=None if metadata.is_last_stage else self.suffix,
+            )
+
+        beams, parents = advance_beams(
             self.beams,
             candidates.token_ids,
             candidates.logprobs,
@@ -414,25 +500,28 @@ class AscendBeamExecution:
             output_width=view.output_width,
             workspace=self.runner.beam_workspace,
         )
-        self.previous = metadata
-        output = _logical_output(view.request_ids)
-        if metadata.is_last_stage:
-            return self._terminal(metadata, view, output)
-        if metadata.kind is GRStageKind.DECODE:
+        if metadata.kind is GRStageKind.DECODE and not metadata.is_last_stage:
             assert self.suffix is not None
             target = self.suffix
             if view.input_width != view.output_width:
                 target = self._suffix_bank(view.batch_size, view.output_width, self.suffix.steps)
                 self._suffix_scratch = None
+            elif self._suffix_scratch is None:
+                # Same-width V2 fallback allocates scratch here after the model forward.
+                self._suffix_scratch = self.suffix.new_scratch()
             self.suffix.reorder_to(target, parents, self._suffix_scratch)
             self.suffix = target
-        return attach_stage_receipt(output, metadata)
+        return beams
+
+    @staticmethod
+    def _stop_aware(metadata) -> bool:
+        params = metadata.beam_params
+        return not params.ignore_stop_tokens and bool(params.stop_token_ids)
 
     def _pack_terminal(self, metadata):
         assert self.beams is not None
         options = metadata.output_options
-        params = metadata.beam_params
-        stop_aware = not params.ignore_stop_tokens and bool(params.stop_token_ids)
+        stop_aware = self._stop_aware(metadata)
         result = (
             self.beams
             if stop_aware
@@ -519,8 +608,14 @@ class AscendBeamExecution:
 
     def retire(self, frame):
         metadata = getattr(frame, GR_RETIRE_OUTPUT_ATTR)
-        if frame.total_num_scheduled_tokens or getattr(frame, GR_STAGE_OUTPUT_ATTR, None):
-            raise ValueError("Retirement must not contain model work")
+        if (
+            not isinstance(metadata, GRRetireMetadata)
+            or frame.total_num_scheduled_tokens
+            or frame.num_scheduled_tokens
+            or getattr(frame, GR_STAGE_OUTPUT_ATTR, None)
+            or metadata.session_id not in frame.finished_req_ids
+        ):
+            raise ValueError("Invalid Ascend retirement control frame")
         if metadata != self.last_retirement:
             terminal = self._terminal_pending
             if terminal is not None:
@@ -551,15 +646,15 @@ class AscendBeamExecution:
         return output
 
     def cancel_finished(self, ids):
-        # GR retirement owns the active session, including a failed Prefill.
-        if set(ids).intersection(self.request_ids):
-            raise RuntimeError("Active Beam resources require a retirement frame")
-        for rid in ids:
+        # Native finish notifications can arrive while a Beam stage is draining.
+        # Only its terminal receipt or retirement may release those requests.
+        for rid in set(ids).difference(self.request_ids):
             self.runner.requests.pop(rid, None)
 
     def close(self):
         if self.session is not None or self._terminal_pending is not None:
             self._release()
+        self.sid_vocab = None
         self._terminal_host_buffer = None
         self._terminal_copy_stream = None
         if self.projection is not None:

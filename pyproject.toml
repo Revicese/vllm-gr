@@ -63,6 +63,7 @@ dev = [
     "mypy==1.11.1",
     "psutil",
     "PyYAML>=6.0",
+    "jsonschema==4.23.0",
     # Regenerates vllm_gr/entrypoints/grpc/generated/. Pinned: the bundled protoc
     # version is written into the output, so another release yields a diff.
     "grpcio-tools==1.84.0",
@@ -83,6 +84,9 @@ Issues = "https://github.com/vllm-project/vllm-gr/issues"
 
 [project.entry-points."vllm.general_plugins"]
 vllm_gr = "vllm_gr.plugin:register"
+
+[project.entry-points."vllm.platform_plugins"]
+vllm_gr_ascend = "vllm_gr.platforms.npu:register"
 
 [project.scripts]
 vllm-gr-sidecar = "vllm_gr.sidecar.__main__:main"
@@ -153,4 +157,7 @@ cann = "cann"
 fx_arange = "fx_arange"
 
 [tool.typos.default.extend-words]
+# Vendor prefix in the Torch-MLU distribution alias.
+byted = "byted"
+cann = "cann"
 nd = "nd"

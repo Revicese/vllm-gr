@@ -52,15 +52,12 @@ def cuda_platform_plugin() -> str | None:
     return None
 
 
-def ascend_platform_plugin() -> str | None:
+def rocm_platform_plugin() -> str | None:
     from vllm.platforms import current_platform
 
-    if current_platform.device_type == "npu":
-        if any(
-            (cls.__module__, cls.__qualname__) == ("vllm_ascend.platform", "NPUPlatform")
-            for cls in type(current_platform).__mro__
-        ):
-            return "vllm_gr.platforms.ascend.platform.AscendGRPlatform"
+    is_rocm = getattr(current_platform, "is_rocm", None)
+    if callable(is_rocm) and is_rocm() and current_platform.device_type == "cuda":
+        return "vllm_gr.platforms.rocm.platform.RocmGRPlatform"
     return None
 
 
@@ -78,9 +75,21 @@ def musa_platform_plugin() -> str | None:
     return None
 
 
+def npu_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type == "npu" and any(
+        (cls.__module__, cls.__qualname__) == ("vllm_gr.platforms.npu.platform", "AscendPlatform")
+        for cls in type(current_platform).__mro__
+    ):
+        return "vllm_gr.platforms.npu.gr_platform.AscendGRPlatform"
+    return None
+
+
 BUILTIN_PROBES = {
     "cuda": cuda_platform_plugin,
-    "ascend": ascend_platform_plugin,
+    "rocm": rocm_platform_plugin,
+    "ascend": npu_platform_plugin,
     "musa": musa_platform_plugin,
 }
 
@@ -91,12 +100,17 @@ def _origin(entry: metadata.EntryPoint) -> str:
 
 
 def _resolve(native: Platform) -> GRPlatform:
+    from vllm import envs
     from vllm.utils.import_utils import resolve_obj_by_qualname
 
     from .interface import GRPlatform, UnspecifiedGRPlatform
 
+    allowed_plugins = envs.VLLM_PLUGINS
     matches: list[tuple[metadata.EntryPoint, str]] = []
     for entry in metadata.entry_points(group=PLATFORM_PLUGINS_GROUP):
+        if allowed_plugins is not None and entry.name not in allowed_plugins:
+            logger.debug("Skipping GR platform probe %s (not in VLLM_PLUGINS)", _origin(entry))
+            continue
         try:
             probe = entry.load()
         except Exception:
@@ -213,8 +227,7 @@ def select_gr_attention_backend(vllm_config: Any) -> bool:
     engine resolves attention under ``(CUSTOM, ...)`` and does not share an
     entry with engines that use automatic selection. An engine that uses the
     native ``CUSTOM`` slot has the same key; ``fence_attention_selection_cache``
-    keeps the two apart. vLLM-Ascend resets the field on every ``VllmConfig``
-    post-init, so the Worker writes it from the engine's own GR settings right
+    keeps the two apart. The Worker writes the engine's GR settings right
     before building its runner. Returns whether the engine selects Beam
     attention.
 

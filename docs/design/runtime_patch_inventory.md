@@ -12,8 +12,7 @@ process lifecycle.
 ## Activation and maintenance
 
 vLLM loads the GR general plugin in the processes that run inference. The
-plugin discovers an independent GR platform, resolves ModelRunner defaults and
-checks runtime compatibility. See the
+plugin discovers an independent GR platform and checks runtime compatibility. See the
 [GR platform integration guide](module/platform_backend.md) for platform
 selection and ownership.
 
@@ -27,6 +26,10 @@ Backend ownership identifies the shipped platform class responsible for a
 hook. Its installer can run later, for example when a Worker initializes its
 device or when native configuration becomes available. The patch modules
 verify native bindings so repeated initialization can reuse existing wrappers.
+
+The ROCm platform owns no hooks of its own. It selects the CUDA Worker, so the
+CUDA-owned hooks also run on ROCm, and the machine inventory records its runtime
+pin under `rocm` in `current_runtime`.
 
 ## Maintaining a patch
 
@@ -60,9 +63,11 @@ Owner: `vllm_gr/plugin.py`
 Installer: `vllm_gr.platforms.install_gr_platform_on_worker` (attention seam)
 and `vllm_gr.plugin.register` (runtime patch plan)
 
-The plugin discovers an independent `current_gr_platform`. GR Worker
-construction installs it as that worker process's `current_platform`, so
-vLLM's native selector consults `GRPlatform.get_attn_backend_cls`, and writes
+The plugin discovers an independent `current_gr_platform`. External GR
+platform entry points are filtered by native `VLLM_PLUGINS` before loading
+or probing, while selection retains distribution origins and ambiguity checks.
+GR Worker construction installs it as that worker process's `current_platform`,
+so vLLM's native selector consults `GRPlatform.get_attn_backend_cls`, and writes
 the engine's Beam intent into `attention_config.backend`. That field is part of
 the selector cache key. `CUSTOM` is also vLLM's slot for separately registered
 native backends, so the override answers `CUSTOM` with the Beam backend only
@@ -241,9 +246,9 @@ must stay valid across native weight reload.
 
 Scope: `backend`; backend ID: `ascend`
 
-Owner: `vllm_gr/platforms/ascend/spawn_patch.py`
+Owner: `vllm_gr/platforms/npu/spawn_patch.py`
 
-Installer: `vllm_gr.platforms.ascend.spawn_patch.apply_npu_spawn_patch`
+Installer: `vllm_gr.platforms.npu.spawn_patch.apply_npu_spawn_patch`
 
 Risk: `medium`; process roles: `main`, `engine_core`
 
@@ -261,6 +266,9 @@ Installer: `vllm_gr.platforms.ascend.config_compat.apply_engine_core_config_sani
 
 Risk: `high`; process roles: `main`, `engine_core`, `worker`
 
+This hook applies only to the legacy vendor integration. Native Ascend
+preserves the GR configuration directly.
+
 The [Ascend configuration patch](../../vllm_gr/platforms/ascend/config_compat.py)
 retains GR settings while filtering keys passed to the native configuration
 reader. Fresh EngineCore processes install the common plan before native
@@ -274,7 +282,8 @@ Owner: `vllm_gr/v1/worker/npu/v2/kv_cache.py`
 
 Installer: `vllm_gr.v1.worker.npu.v2.kv_cache.install_beam_kv_allocation_policy`
 
-`AscendGRModelRunner.initialize_kv_cache` installs the policy before the
+Native Ascend allocates its own KV cache and skips this hook.
+In the legacy integration, `AscendGRModelRunner.initialize_kv_cache` installs the policy before the
 vendor V2 runner allocates its Beam KV cache. The policy wraps
 `vllm_ascend.worker.v2.attn_utils.requires_contiguous_pa_kv_cache`.
 
@@ -288,6 +297,21 @@ padding pages and checks the padded KV length against the capture capacity.
 The contiguous Beam prefix policy accepts the exact `AscendBeamAttentionImpl`
 class. Other implementations and subclasses retain native allocation policy.
 This guard follows the Ascend backend selected through the native platform seam.
+
+### GR-PATCH-023 — Ascend Allocator Cleanup Compatibility
+
+Scope: `backend`; backend ID: `ascend`
+
+Owner: `vllm_gr/platforms/npu/runtime.py`
+
+Installer: `vllm_gr.platforms.npu.runtime.install_npu_allocator_compat`
+
+The independent Ascend integration routes native Torch accelerator cache
+cleanup to `torch.npu.empty_cache()` for the NPU allocator only. Other devices
+retain the original behavior. Remove this compatibility hook when TorchNPU
+implements the native DeviceAllocator contract.
+
+Risk: `medium`; process roles: `main`, `engine_core`, `worker`
 
 ## Retired patches
 
@@ -305,4 +329,4 @@ installer and no entry in the checked list above.
 | `GR-PATCH-012` | Ascend stage projection weight hooks | Ascend V2 owns graph teardown and projection refresh around native weight updates |
 | `GR-PATCH-018` | `penalties_triton_warmup` | Ascend V2 skips native sampler warmup for Beam-only deployments and keeps it for mixed serving |
 | `GR-PATCH-022` | Prefix-cache hash memoization | Native 0.34 hash chains keep frontend and EngineCore consistent |
-| `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order |
+| `GR-PATCH-023` | Ascend V1 `NPUModelRunner._may_reorder_batch` | Ascend V2 selects Prefill logits and assembles Decode prefix tables in Beam session order. It validates retirement frames before releasing native request slots |

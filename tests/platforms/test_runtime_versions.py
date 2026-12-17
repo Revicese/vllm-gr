@@ -222,7 +222,7 @@ def test_require_npu_accepts_external_platform_on_native_ascend() -> None:
 
     external = ExternalPlatform()
     with (
-        mock.patch("vllm.platforms.current_platform", _FakeAscendPlatform()),
+        mock.patch("vllm.platforms.current_platform", native_platform("OOT", "npu")),
         mock.patch("vllm_gr.platforms.get_current_gr_platform", return_value=external),
     ):
         CheckEnvSubcommand.cmd(Namespace(npu=True))
@@ -323,7 +323,7 @@ def test_npu_cli_rejects_unusable_fla(
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("platform_enum", "placement", "require_npu", "message"),
     [
-        ("ROCM", "cuda", False, "ROCM"),
+        ("TPU", "tpu", False, "TPU"),
         ("OOT", "npu", False, "OOT"),
         ("CUDA", "cuda", True, "--npu requires the native Ascend platform"),
     ],

@@ -43,7 +43,8 @@ def get_gpu_prefill_buckets(runner: Any) -> list[int]:
     Native config has already resolved its default/list/maximum precedence.
     Do not union in extra sizes or capacity endpoints: capacity is not a
     capture budget. An empty native list must stay empty. The KV-bound knob
-    changes attention coverage, not an explicitly configured native list.
+    only opts the small buckets into a GR list; it does not change a native
+    list or the attention coverage of a capture.
     """
     from vllm_gr.config import GRConfig
 
@@ -248,6 +249,11 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                 full = full[: self._max_full_descs_to_capture]
             for desc in full:
                 self._capture_descs = {CUDAGraphMode.FULL: [desc]}
+                logger.info(
+                    "Capturing GR Prefill FULL graph: %d tokens, %d requests",
+                    desc.num_tokens,
+                    desc.num_reqs,
+                )
                 try:
                     # These graphs replay only for fresh prompts when dense
                     # Prefill is requested (see beam_dense_prefill).
@@ -270,6 +276,11 @@ class GRPrefillCudaGraphManager(ModelCudaGraphManager):
                         str(error),
                     )
                 else:
+                    # Surface an asynchronous device fault at the graph that
+                    # caused it. Otherwise it is reported by the next graph's
+                    # capture_begin synchronize (or much later), which names an
+                    # unrelated shape and hides the failing capture.
+                    torch.accelerator.synchronize(self.device)
                     self._successful.add(desc)
             self._capture_finished = True
         finally:

@@ -36,14 +36,15 @@ GR_RETIRE_RESULT_ATTR = "gr_retire_result"
 
 
 def validate_dispatch_request(request: BeamBatchRequest, *, trie_count: int | None = None) -> None:
-    """Validate shared V1 semantics before native ADD or Worker allocation."""
+    """Check the wire contract. Deployment admission additionally checks gr.beam_batch_sizes."""
     validate_beam_batch_request(request)
     if trie_count is not None and any(item.trie_id >= trie_count for item in request.items):
         raise ValueError("trie_id is outside the loaded constraint table")
     if len(request.items) not in SUPPORTED_BEAM_BATCH_SIZES:
         raise ValueError(
-            "beam_search supports batch sizes "
-            f"{SUPPORTED_BEAM_BATCH_SIZES}, got {len(request.items)}"
+            "The Beam protocol supports batch sizes "
+            f"{SUPPORTED_BEAM_BATCH_SIZES}, got {len(request.items)}. "
+            "The requested size must also be listed in gr.beam_batch_sizes."
         )
     if request.items[0].request.request_id != request.batch_id:
         raise ValueError("batch_id and the first native request_id must match")
@@ -278,7 +279,9 @@ class GRDispatchSession:
     capacity: GRExecutionCapacity
 
 
-def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
+def validate_dispatch_session(
+    scheduler_output: Any, *, trie_count: int | None = None
+) -> GRDispatchSession:
     """Validate the stage-invariant half of a GR dispatch.
 
     These facts cannot change between the Prefill and Decode stages of one
@@ -325,7 +328,7 @@ def validate_dispatch_session(scheduler_output: Any) -> GRDispatchSession:
         raise ValueError(f"GR requires W in [1, {MAX_BEAM_WIDTH}] and valid generation params")
     if m.session_init is not None:
         request = m.session_init
-        validate_dispatch_request(request)
+        validate_dispatch_request(request, trie_count=trie_count)
         if (
             m.kind is not GRStageKind.PREFILL
             or request.protocol_version != BEAM_BATCH_PROTOCOL_VERSION

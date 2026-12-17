@@ -4,22 +4,41 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 
+from vllm_gr.platforms.ascend import ASCEND_KV_BLOCK_SIZE
 from vllm_gr.v1.attention.backends.ascend.decode import engine_mode
 from vllm_gr.v1.attention.backends.ascend_v2 import (
     AscendAttentionMetadata,
     BeamDecodeMetadata,
 )
 from vllm_gr.v1.beam.admission import beam_execution_batch_limit
+from vllm_gr.v1.worker.tensor_binding import graph_tensor_binding
 
 from .beam_state import PackedSuffixKV
 
 logger = init_logger(__name__)
+# Compatibility marker for capture accounting changes outside the plan fields.
+_GRAPH_ACCOUNTING_POLICY = "capture-free-memory-delta"
+
+
+@contextmanager
+def _cleanup_on_graph_error(cleanup, *args):
+    try:
+        yield
+    except BaseException as error:
+        try:
+            cleanup(*args)
+        except BaseException as cleanup_error:
+            error.add_note(f"Ascend GR graph cleanup also failed: {cleanup_error!r}")
+        raise
 
 
 def padded_tnd_lengths(query_starts, seq_lens, bucket):
@@ -65,6 +84,15 @@ class PrefillGraph:
     workspaces: dict = field(default_factory=dict)
     lses: dict = field(default_factory=dict)
     shared_workspaces: list[torch.Tensor] | None = None
+    _last_update_signature: tuple[Any, ...] | None = field(default=None, init=False, repr=False)
+
+    @property
+    def ready(self) -> bool:
+        return (
+            self.graph is not None
+            and self.output is not None
+            and (self.layout != "BSND" or self.compact is not None)
+        )
 
     def fia(self, kwargs, output):
         """Bind FIA to a fixed workspace; record only host-varying TND tasks."""
@@ -108,7 +136,8 @@ class PrefillGraph:
         if self.capturing and self.layout == "TND":
             stream = torch.npu.current_stream()
             torch.npu.graph_task_group_begin(stream)
-            operation(**args)
+            with _cleanup_on_graph_error(torch.npu.graph_task_group_end, stream):
+                operation(**args)
             handle = torch.npu.graph_task_group_end(stream)
             # The graph pool owns its intermediate storage. Keep pointer
             # aliases for the update rather than retaining all layer activations.
@@ -119,6 +148,7 @@ class PrefillGraph:
             }
             retained["out"] = [weak(output), weak(lse)]
             self.tasks.append((handle, retained))
+            self._last_update_signature = None
         else:
             operation(**args)
 
@@ -126,6 +156,13 @@ class PrefillGraph:
         import torch_npu
 
         serving = torch.npu.current_stream()
+        signature = (serving, tuple(q_ends), tuple(kv_lens), graph_tensor_binding(block_table))
+        # Replay refreshes the bound block-table storage even when the FIA
+        # geometry stays the same. Capturing another task invalidates the key.
+        if signature == self._last_update_signature:
+            return
+
+        self._last_update_signature = None
         with torch.npu.stream(stream):
             stream.wait_stream(serving)
             for handle, args in self.tasks:
@@ -136,9 +173,11 @@ class PrefillGraph:
                     block_table=block_table,
                 )
                 torch.npu.graph_task_update_begin(stream, handle)
-                torch_npu.npu_fused_infer_attention_score_v2.out(**runtime)
+                with _cleanup_on_graph_error(torch.npu.graph_task_update_end, stream):
+                    torch_npu.npu_fused_infer_attention_score_v2.out(**runtime)
                 torch.npu.graph_task_update_end(stream)
         serving.wait_stream(stream)
+        self._last_update_signature = signature
 
 
 @dataclass
@@ -163,6 +202,7 @@ class PiecewiseDecode:
     descriptor: BeamPiecewiseDescriptor
     ids: torch.Tensor
     positions: torch.Tensor
+    ready: bool = False
 
 
 class AscendGraphManager:
@@ -198,29 +238,39 @@ class AscendGraphManager:
         if gr.deployment.prefill_graph_enabled:
             from vllm_gr.v1.worker.prefill_graph_common import get_default_buckets
 
-            limit = min(max_tokens, max_context)
-            self.buckets = tuple(
-                sorted({min(value, limit) for value in get_default_buckets(config)})
-            )
+            limit = min(max_tokens, self.max_batch * self.max_kvlen)
+            configured = get_default_buckets(config)
+            tnd_buckets = {min(value, limit) for value in configured}
+            legacy_limit = min(max_tokens, max_context)
+            legacy_buckets = {min(value, legacy_limit) for value in configured}
+            # Smaller captures can still be needed when TND padding must fit one request.
+            tnd_buckets.update(bucket for bucket in legacy_buckets if bucket <= limit)
+            self.buckets = tuple(sorted(tnd_buckets))
+            bsnd_buckets = tnd_buckets | legacy_buckets
             self.bsnd_specs = tuple(
                 (tokens, batch)
                 for tokens, batch in parse_bsnd_specs(
-                    options.get("bsnd_capture_specs", ""), self.buckets
+                    options.get("bsnd_capture_specs", ""), bsnd_buckets
                 )
-                if batch <= batch_limit
+                if batch <= self.max_batch and tokens // batch <= self.max_kvlen
             )
         else:
             self.buckets = ()
             self.bsnd_specs = ()
-        self.cols = (max_context + 127) // 128
+        self.tnd_workspace_groups = (self.buckets[::-1],) if self.buckets else ()
+        self.cols = cdiv(max_context, ASCEND_KV_BLOCK_SIZE)
         # ScatterPaKvCache requires unique, nonnegative slots. Extra pages
         # are private to graph padding and never visible to the scheduler.
-        self.extra_blocks = (max(self.buckets) + 127) // 128 + self.max_batch if self.buckets else 0
+        self.extra_blocks = (
+            cdiv(max(self.buckets), ASCEND_KV_BLOCK_SIZE) + self.max_batch if self.buckets else 0
+        )
         self.decode = {}
         self.prefill = {}
         self.pool = None
         self.capture_stream = None
         self.update_stream = None
+        self._profile_cache_restore: ExitStack | None = None
+        self.profile_capture_count = 0
         self.replays = {"decode": 0, "piecewise_decode": 0, "TND": 0, "BSND": 0}
         self.decode_fallbacks = {}
         self.last_prefill_replay = None
@@ -259,7 +309,60 @@ class AscendGraphManager:
         return self.extra_blocks * sum(spec.page_size_bytes for spec in specs.values())
 
     def _has_capture_shapes(self) -> bool:
-        return bool(self.decode_shapes or self.buckets or self.piecewise_shape is not None)
+        return bool(
+            self.decode_shapes
+            or self.bsnd_specs
+            or self.tnd_workspace_groups
+            or self.piecewise_shape
+        )
+
+    def startup_plan_factors(self) -> dict[str, object]:
+        return {
+            "tnd_workspace_groups": [list(group) for group in self.tnd_workspace_groups],
+            "accounting_policy": _GRAPH_ACCOUNTING_POLICY if self._has_capture_shapes() else None,
+            "bsnd_specs": [list(spec) for spec in self.bsnd_specs],
+            "decode_mode": self.decode_mode,
+            "decode_shapes": [list(shape) for shape in self.decode_shapes],
+            "piecewise_shape": list(self.piecewise_shape) if self.piecewise_shape else None,
+            "max_batch": self.max_batch,
+            "max_kvlen": self.max_kvlen,
+            "steps": self.steps,
+            "cols": self.cols,
+            "extra_blocks": self.extra_blocks,
+        }
+
+    def _has_graph_resources(self) -> bool:
+        return (
+            self.pool is not None
+            or self.capture_stream is not None
+            or self.update_stream is not None
+            or bool(self.decode or self.prefill)
+            or self.piecewise is not None
+            or self._profile_cache_restore is not None
+        )
+
+    def _capture_state(self) -> str:
+        if self._profile_cache_restore is not None:
+            kv = "temporary"
+        elif self.runner.kv_cache is not None:
+            kv = "bound"
+        else:
+            kv = "unallocated"
+        if self.captured:
+            graph = "captured"
+        elif self._has_graph_resources():
+            graph = "allocated"
+        else:
+            graph = "empty"
+        return f"source={getattr(self.runner, 'kv_budget_source', 'unknown')} kv={kv} graph={graph}"
+
+    def require_startup_kv(self) -> None:
+        if self._has_capture_shapes() and (
+            self._profile_cache_restore is not None or self.runner.kv_cache is None
+        ):
+            raise RuntimeError(
+                f"Ascend GR graph capture requires persistent KV ({self._capture_state()})"
+            )
 
     @torch.inference_mode()
     def profile_graph_bytes(self, specs):
@@ -267,11 +370,15 @@ class AscendGraphManager:
         if not self._has_capture_shapes():
             return 0
 
+        if self.runner.kv_cache is not None or self.captured or self._has_graph_resources():
+            raise RuntimeError(
+                f"Ascend GR graph probe requires unallocated KV ({self._capture_state()})"
+            )
+
         from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
 
         from .kv_cache import BeamKVCache
 
-        assert self.runner.kv_cache is None and not self.prefill and not self.decode
         first = next(iter(specs.values()))
         config = KVCacheConfig(0, [], [KVCacheGroupSpec(list(specs), first)])
         physical_blocks = max(1, self.extra_blocks)
@@ -283,26 +390,27 @@ class AscendGraphManager:
             )
         cache = BeamKVCache(config, caches, physical_blocks)
         layers = self.runner.vllm_config.compilation_config.static_forward_context
-        previous = {name: layers[name].kv_cache for name in caches}
-        try:
-            self.runner.kv_cache = cache
-            for name in caches:
-                layers[name].kv_cache = caches[name]
-            torch.npu.empty_cache()
-            free_before = torch.npu.mem_get_info(self.device)[0]
-            self._capture_graphs()
-            self.runner.synchronize()
-            return max(0, free_before - torch.npu.mem_get_info(self.device)[0])
-        finally:
+        restore = ExitStack()
+        restore.callback(setattr, self.runner, "kv_cache", None)
+        for name in caches:
+            restore.callback(setattr, layers[name], "kv_cache", layers[name].kv_cache)
+        self._profile_cache_restore = restore
+        with _cleanup_on_graph_error(self.close):
             try:
-                self.close()
+                self.runner.kv_cache = cache
+                for name in caches:
+                    layers[name].kv_cache = caches[name]
+                torch.npu.empty_cache()
+                free_before = torch.npu.mem_get_info(self.device)[0]
+                self.profile_capture_count += 1
+                self._capture_graphs()
+                self.runner.synchronize()
+                graph_bytes = max(0, free_before - torch.npu.mem_get_info(self.device)[0])
             finally:
-                self.runner.kv_cache = None
-                for name, original in previous.items():
-                    layers[name].kv_cache = original
                 del cache
                 caches.clear()
-                torch.npu.empty_cache()
+        self.close()
+        return graph_bytes
 
     def _capture_graphs(self):
         self.pool = torch.npu.graph_pool_handle()
@@ -315,12 +423,16 @@ class AscendGraphManager:
 
     @torch.inference_mode()
     def capture_startup(self):
-        if self.captured:
+        if self.captured and self._profile_cache_restore is None:
             return bool(self.decode or self.prefill or self.piecewise)
+        if self._has_graph_resources():
+            self.close()
         if not self._has_capture_shapes():
             self.captured = True
             return False
-        self._capture_graphs()
+        self.require_startup_kv()
+        with _cleanup_on_graph_error(self.close):
+            self._capture_graphs()
         self.captured = True
         return bool(self.decode or self.prefill or self.piecewise)
 
@@ -343,7 +455,8 @@ class AscendGraphManager:
         rows = batch * width
         cache = self.runner.kv_cache
         bank = PackedSuffixKV.from_cache(cache.caches, batch, width, 1, self.device)
-        prefix = min(cache.block_size, self.max_kvlen)
+        max_position = self.runner.vllm_config.model_config.max_model_len - self.steps
+        prefix = max(1, min(cache.block_size, self.max_kvlen, max_position))
         metadata = BeamDecodeMetadata(
             torch.zeros((batch, 1), dtype=torch.int32, device=self.device),
             torch.full((batch,), prefix, dtype=torch.int32, device=self.device),
@@ -382,6 +495,7 @@ class AscendGraphManager:
         entries = self._piecewise_entries(entry.descriptor)
         if not entries or any(cache[entry.descriptor].aclgraph is None for cache in entries):
             raise RuntimeError("Ascend GR Decode did not capture the PIECEWISE graph")
+        entry.ready = True
         logger.info(
             "Ascend GR captured %d Decode subgraphs for B=%d W=%d", len(entries), batch, width
         )
@@ -391,9 +505,9 @@ class AscendGraphManager:
             self._capture_prefill("BSND", total, batch)
         # TND replays use the same serving stream. Start with the largest
         # bucket so later captures can reuse its fixed-address FIA scratch.
-        shared_workspaces: list[torch.Tensor] = []
-        for total in reversed(self.buckets):
-            if (total + self.max_batch - 1) // self.max_batch <= self.max_kvlen:
+        for group in self.tnd_workspace_groups:
+            shared_workspaces: list[torch.Tensor] = []
+            for total in group:
                 self._capture_prefill(
                     "TND", total, min(total, self.max_batch), shared_workspaces=shared_workspaces
                 )
@@ -437,8 +551,8 @@ class AscendGraphManager:
             metadata,
             bank,
         )
-        self._capture(entry, metadata)
         self.decode[(batch, width)] = entry
+        self._capture(entry, metadata)
 
     def _capture_prefill(
         self, layout, total, batch, *, shared_workspaces: list[torch.Tensor] | None = None
@@ -485,10 +599,10 @@ class AscendGraphManager:
             self.runner._mask(),
             graph_prefill=entry,
         )
+        self.prefill[(layout, total, batch if layout == "BSND" else 0)] = entry
         self._capture(entry, metadata)
         if layout == "BSND":
             entry.compact = torch.empty_like(entry.output)
-        self.prefill[(layout, total, batch if layout == "BSND" else 0)] = entry
 
     @torch.inference_mode()
     def replay(
@@ -504,9 +618,14 @@ class AscendGraphManager:
                     return None
                 return self._replay_decode(ids, positions, metadata)
             entry = self.piecewise
-            if entry is not None and self.piecewise_shape == (
-                metadata.prefix_lens.numel(),
-                ids.numel() // metadata.prefix_lens.numel(),
+            if (
+                entry is not None
+                and entry.ready
+                and self.piecewise_shape
+                == (
+                    metadata.prefix_lens.numel(),
+                    ids.numel() // metadata.prefix_lens.numel(),
+                )
             ):
                 entry.ids.copy_(ids)
                 entry.positions.copy_(positions)
@@ -590,7 +709,7 @@ class AscendGraphManager:
             for capacity, b in self.bsnd_specs:
                 if b == batch and max(counts) <= capacity // batch:
                     entry = self.prefill.get(("BSND", capacity, batch))
-                    if entry is not None:
+                    if entry is not None and entry.ready:
                         return self._replay_bsnd(entry, ids, positions, metadata, counts)
         buckets = (total,) if user_kv_prefill_tokens is not None else self.buckets
         for bucket in buckets:
@@ -693,19 +812,24 @@ class AscendGraphManager:
         tnd_bounds = {
             (bucket, batch): entry.max_kvlen
             for (layout, bucket, _), entry in self.prefill.items()
-            if layout == "TND" and entry.graph is not None and entry.output is not None
+            if layout == "TND" and entry.ready
             for batch in range(1, min(bucket, self.max_batch) + 1)
             if (bucket + batch - 1) // batch <= entry.max_kvlen
         }
+        decode_shapes = sorted(
+            shape
+            for shape, entry in self.decode.items()
+            if entry.graph is not None and entry.output is not None
+        )
+        piecewise_shape = (
+            self.piecewise_shape if self.piecewise is not None and self.piecewise.ready else None
+        )
+        prefill_shapes = sorted(shape for shape, entry in self.prefill.items() if entry.ready)
         return {
-            "mode": "acl_graph" if self.decode or self.prefill or self.piecewise else "eager",
-            "decode_shapes": sorted(
-                shape
-                for shape, entry in self.decode.items()
-                if entry.graph is not None and entry.output is not None
-            ),
-            "piecewise_decode_shape": self.piecewise_shape if self.piecewise else None,
-            "prefill_shapes": sorted(self.prefill),
+            "mode": "acl_graph" if decode_shapes or piecewise_shape or prefill_shapes else "eager",
+            "decode_shapes": decode_shapes,
+            "piecewise_decode_shape": piecewise_shape,
+            "prefill_shapes": prefill_shapes,
             "gr_prefill_buckets": sorted({bucket for bucket, _ in tnd_bounds}),
             "gr_prefill_captures": sorted(tnd_bounds),
             "gr_prefill_kv_bounds": {
@@ -717,19 +841,33 @@ class AscendGraphManager:
             "misses": self.misses,
         }
 
-    def close(self):
-        if self.decode or self.prefill or self.piecewise:
-            self.runner.synchronize()
+    def _reset_graphs(self):
+        with ExitStack() as reset:
             for entry in (*self.decode.values(), *self.prefill.values()):
-                entry.graph.reset()
-        if self.piecewise is not None:
-            descriptor = self.piecewise.descriptor
-            for entries in self._piecewise_entries(descriptor):
-                graph = entries.pop(descriptor).aclgraph
-                if graph is not None:
-                    graph.reset()
+                if entry.graph is not None:
+                    reset.callback(entry.graph.reset)
+            if self.piecewise is not None:
+                descriptor = self.piecewise.descriptor
+                for entries in self._piecewise_entries(descriptor):
+                    graph = entries[descriptor].aclgraph
+                    if graph is not None:
+                        reset.callback(graph.reset)
+                    reset.callback(entries.pop, descriptor)
+
+    def close(self):
+        if self._has_graph_resources():
+            # In-flight work can still reference graphs, streams and profiling KV.
+            self.runner.synchronize()
+        try:
+            self._reset_graphs()
+        finally:
             self.piecewise = None
-        self.decode.clear()
-        self.prefill.clear()
-        self.pool = self.capture_stream = self.update_stream = None
-        self.captured = False
+            self.decode.clear()
+            self.prefill.clear()
+            self.pool = self.capture_stream = self.update_stream = None
+            self.captured = False
+            if self._profile_cache_restore is not None:
+                restore = self._profile_cache_restore
+                self._profile_cache_restore = None
+                restore.close()
+                torch.npu.empty_cache()

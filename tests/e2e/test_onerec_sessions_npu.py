@@ -36,7 +36,7 @@ from tests.helpers.processes import stop_process_group
 
 require_npu(allow_module_level=True)
 
-from vllm_gr.v1.worker.npu.v2.ops import xattention  # noqa: E402
+from vllm_gr.v1.attention.backends.ascend import xattention  # noqa: E402
 
 if not xattention.is_available():
     pytest.skip("NPU XAttention operators are unavailable", allow_module_level=True)
@@ -47,7 +47,7 @@ pytestmark = pytest.mark.npu_test
 _STEPS = 3
 # Each 127-token prompt plus the SID begin token occupies 128 Prefill tokens.
 # Four prompts fill max_num_batched_tokens=512 with chunked Prefill disabled.
-_SESSION_SIZES = (1, 3, 4)
+_SESSION_SIZES = (1, 2, 4)
 
 
 class SessionTraceWorkerExtension:
@@ -55,6 +55,12 @@ class SessionTraceWorkerExtension:
 
     model_runner: Any
     _session_trace: NPUV2BeamTrace
+
+    def check_session_released(self, request_ids: tuple[str, ...]) -> None:
+        runtime = self.model_runner._gr_ascend_beam
+        beam = runtime.beam_execution
+        assert beam is not None and beam.session is None and not beam.request_ids
+        assert set(request_ids).isdisjoint(runtime.requests)
 
     def session_trace_start(self) -> None:
         self._session_trace = NPUV2BeamTrace(self.model_runner)
@@ -152,6 +158,7 @@ def _run_session_case(
         assert event["request_ids"] == first["session_items"], events
     assert all("session_items" not in event for event in events[1:]), events
     assert not llm.llm_engine.has_unfinished_requests()
+    llm.collective_rpc("check_session_released", args=(tuple(first["session_items"]),))
     assert llm.reset_prefix_cache(), "NPU session retained scheduler resources"
     print(f"NPU session: items={count}, stages={events}, passed", flush=True)
     return outputs
@@ -181,7 +188,7 @@ def _run_sessions(work_dir: Path, *, constrained: bool, in_process: bool) -> Non
         config.update(
             constraint_mode="table",
             constraint_table={
-                "backend": "npu",
+                "backend": "platform",
                 "max_top_k": _BEAM_WIDTH,
                 "path": str(work_dir / "onerec_npu_sessions.safetensors"),
                 "format": "constraint_table_v1",

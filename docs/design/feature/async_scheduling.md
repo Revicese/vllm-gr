@@ -51,12 +51,11 @@ uses its own stream.
 | Orange | Host layout preparation and the next Decode. |
 | Cyan | Status copy on its own stream. |
 
-The two model runners hand off host buffers differently:
-
-| First Decode after Prefill | When the worker can update native request state |
-| --- | --- |
-| CUDA ModelRunner V1 | After the input event, when present. Prefill can still be reading pinned host buffers that the update will reuse, so the stage fence waits for it. |
-| CUDA ModelRunner V2 | As soon as the layout is ready. V2 builds a fresh input batch for every step and reuses no pinned host buffers, so its fence is a no-op. |
+The CUDA ModelRunner V2 can update native request state as soon as the first
+Decode layout is ready. Native Prefill builds a fresh `InputBatch` for every
+step, so the native-output fence over Prefill inputs is a no-op. GR Decode
+still reuses two pinned host slots and waits for a slot's previous H2D copy
+when necessary before overwriting it.
 
 ## Ascend stage execution
 
@@ -107,11 +106,14 @@ host preparation overlaps the previous GPU stage.
 ## Validation
 
 The [OneRec scheduler system test](../../../tests/e2e/test_onerec_scheduler_gpu.py)
-covers offline and online execution on both CUDA runners, including retirement
-at result delivery; on Ascend, the [worker](../../../tests/v1/worker/test_model_runner_patch_npu.py),
-[cleanup](../../../tests/v1/worker/test_stage_preparation_rollback_npu.py) and
-[dynamic-width](../../../tests/e2e/test_dynamic_beam_npu.py) tests cover row
-counts, failure recovery and eager or graph execution.
+covers offline and online execution on CUDA ModelRunner V2, including retirement
+at result delivery. On Ascend, the
+[V2 worker tests](../../../tests/v1/worker/test_ascend_v2_execution_capacity.py)
+check session row order and graph requirements. The
+[retirement tests](../../../tests/v1/worker/test_ascend_v2_retirement_npu.py)
+exercise native slot release and retry after failed cleanup. The
+[dynamic-width test](../../../tests/e2e/test_dynamic_beam_npu.py) covers eager
+and graph execution.
 
 ## Source map
 
@@ -119,9 +121,8 @@ counts, failure recovery and eager or graph execution.
 | --- | --- |
 | [GR scheduler](../../../vllm_gr/v1/core/sched/beam_async_scheduler.py) | Stage issue, ownership filtering, acknowledgements and retirement. |
 | [CUDA stage runner](../../../vllm_gr/v1/worker/cuda/gpu_beam_stage_runner.py) | Orders device work and status copies. |
-| [V1 hooks](../../../vllm_gr/v1/worker/cuda/v1/gpu_beam_stage_runner_v1.py) | Implements the pinned-host-buffer fence after Prefill. |
-| [V2 hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Reuses no host buffers, so its fence is a no-op. |
-| [Ascend stage runner](../../../vllm_gr/v1/worker/npu/npu_beam_stage_runner.py) | Executes and samples a pending stage. |
+| [CUDA hooks](../../../vllm_gr/v1/worker/cuda/v2/gpu_beam_stage_runner_v2.py) | Native Prefill builds a fresh `InputBatch`, so the Prefill fence is a no-op; GR Decode reuses pinned host slots. |
+| [Ascend Beam runner](../../../vllm_gr/v1/worker/npu/v2/beam_runner.py) | Executes and samples a pending stage. |
 
 [Beam batch execution](beam_batch_execution.md#validation-boundaries) defines
 admission. The [constraint-table example](../../configuration/constraint_tables.md#configure-the-engine) shows
