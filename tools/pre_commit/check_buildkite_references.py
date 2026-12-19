@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import argparse
 import ast
-import re
 import shlex
 import sys
 from pathlib import Path
 from typing import Any
 
+import regex as re
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -153,6 +153,68 @@ def _upload_targets(tokens: list[str]) -> list[str]:
     return targets
 
 
+def _string_constants(tree: ast.Module) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+            value = statement.value
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+            value = statement.value
+        else:
+            continue
+        if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                constants[target.id] = value.value
+    return constants
+
+
+def _imported_string_constants(tree: ast.Module, root: Path) -> dict[str, dict[str, str]]:
+    imported_modules: dict[str, str] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom) and statement.level == 0 and statement.module:
+            for alias in statement.names:
+                local_name = alias.asname or alias.name
+                imported_modules[local_name] = f"{statement.module}.{alias.name}"
+        elif isinstance(statement, ast.Import):
+            for alias in statement.names:
+                local_name = alias.asname or alias.name.split(".", 1)[0]
+                imported_modules[local_name] = alias.name
+
+    results: dict[str, dict[str, str]] = {}
+    for local_name, module_name in imported_modules.items():
+        if not all(part.isidentifier() for part in module_name.split(".")):
+            continue
+        module_path = root.joinpath(*module_name.split(".")).with_suffix(".py")
+        if not module_path.is_file():
+            continue
+        try:
+            module_tree = ast.parse(
+                module_path.read_text(encoding="utf-8"), filename=str(module_path)
+            )
+        except (OSError, SyntaxError, UnicodeError):
+            continue
+        results[local_name] = _string_constants(module_tree)
+    return results
+
+
+def _resolve_baseline_filename(
+    expression: ast.expr,
+    constants: dict[str, str],
+    imported_constants: dict[str, dict[str, str]],
+) -> str | None:
+    if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
+        return expression.value
+    if isinstance(expression, ast.Name):
+        return constants.get(expression.id)
+    if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Name):
+        return imported_constants.get(expression.value.id, {}).get(expression.attr)
+    return None
+
+
 def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -> None:
     baseline_dir = root / "tests" / "baseline"
     for test_file in sorted(test_files):
@@ -163,21 +225,8 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
                 f"{test_file.relative_to(root)}: cannot inspect baseline references: {error}"
             )
             continue
-        constants: dict[str, str] = {}
-        for statement in tree.body:
-            if isinstance(statement, ast.Assign):
-                targets = statement.targets
-                value = statement.value
-            elif isinstance(statement, ast.AnnAssign):
-                targets = [statement.target]
-                value = statement.value
-            else:
-                continue
-            if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
-                continue
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    constants[target.id] = value.value
+        constants = _string_constants(tree)
+        imported_constants = _imported_string_constants(tree, root)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -193,11 +242,12 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
                     (keyword.value for keyword in node.keywords if keyword.arg == "filename"),
                     None,
                 )
-            if isinstance(filename_node, ast.Constant) and isinstance(filename_node.value, str):
-                filename = filename_node.value
-            elif isinstance(filename_node, ast.Name) and filename_node.id in constants:
-                filename = constants[filename_node.id]
-            else:
+            filename = (
+                _resolve_baseline_filename(filename_node, constants, imported_constants)
+                if filename_node is not None
+                else None
+            )
+            if filename is None:
                 errors.append(
                     f"{test_file.relative_to(root)}:{node.lineno}: "
                     "get_baseline_path must use a literal filename or module-level string "

@@ -175,17 +175,15 @@ class StageProjection:
     def supports(model: torch.nn.Module) -> bool:
         """Direct projection must preserve the loaded model's logits implementation."""
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
-        from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
-        from vllm.model_executor.models.qwen3_moe import Qwen3MoeForCausalLM
 
+        from vllm_gr.models import projection_capabilities
         from vllm_gr.ops.sliced_logits import is_supported_unquantized_lm_head
 
         processor = getattr(model, "logits_processor", None)
         head = getattr(model, "lm_head", None)
         weight = getattr(head, "weight", None)
-        compute = getattr(getattr(model, "compute_logits", None), "__func__", None)
         return (
-            compute in (Qwen3ForCausalLM.compute_logits, Qwen3MoeForCausalLM.compute_logits)
+            projection_capabilities(model).indexed_stage
             and type(processor) is LogitsProcessor
             and not processor.logits_as_input
             and isinstance(weight, torch.Tensor)
@@ -526,15 +524,28 @@ class AscendConstraintBackend:
             self.info.table_metadata.max_prefix1_degree,
             self.info.table_metadata.max_prefix2_degree,
         )
-        counts = _constraint_candidate_counts(
-            metadata.prefix_token_ids,
-            tables,
-            metadata.current_step,
-            self.info.table_metadata.vocab_size,
-        )
-        mask = (
-            torch.arange(metadata.top_k, device=logits.device)[None, :] < counts[:, None]
-        ).contiguous()
+        if logits.device.type == "npu":
+            from .ops.catalog_mask import canonical_valid_mask
+
+            # Compact projections remap the operator inputs, but validity is
+            # defined by the original prefixes and the selected root's CSR.
+            mask = canonical_valid_mask(
+                metadata.prefix_token_ids,
+                tables,
+                self.info.table_metadata,
+                metadata.current_step,
+                metadata.top_k,
+            )
+        else:
+            counts = _constraint_candidate_counts(
+                metadata.prefix_token_ids,
+                tables,
+                metadata.current_step,
+                self.info.table_metadata.vocab_size,
+            )
+            mask = (
+                torch.arange(metadata.top_k, device=logits.device)[None, :] < counts[:, None]
+            ).contiguous()
         output = build_constraint_output(
             token_ids, logprobs, mask, logits=logits, top_k=metadata.top_k
         )

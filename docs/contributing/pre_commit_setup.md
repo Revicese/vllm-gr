@@ -68,11 +68,10 @@ existing pickle and regex checks keep their own scope. Tests, examples and
 download tools can prepare datasets without these library restrictions.
 
 - Use `pybase64` for fast encoding and decoding in the runtime.
-- Use `vllm.tilelang_utils` for platform-specific TileLang loading. On CUDA,
-  vLLM 0.34.0 imports TileLang when the helper is imported. Keep that import
-  in the code path that needs TileLang.
+- Use `vllm.tilelang_utils` for platform-specific TileLang loading. Keep the
+  import in the code path that needs TileLang.
 - Use `vllm.triton_utils` in shared modules. Direct Triton imports are
-  confined to `ops/cuda/`, `ops/npu/` and the individual kernels listed in
+  confined to `ops/cuda/` and the individual kernels listed in
   [the hook](../../tools/pre_commit/check_runtime_imports.py). These kernels
   rely on the device's Triton distribution, including Triton-Ascend.
 - Keep Hub access behind vLLM's repository helpers or outside the runtime
@@ -94,6 +93,25 @@ isolate runtime dependencies. The hook prints each group's file count.
 See the [CUDA stage hooks contract](../design/module/model_runner_v2.md#cuda-stage-hooks-contract),
 the [CUDA stage typing tests](../../tests/tools/test_stage_typing_gpu.py)
 and the [checker routing tests](../../tests/tools/test_mypy_hook.py).
+
+## Buildkite bootstrap compatibility
+
+The [Static checks workflow](../../.github/workflows/pre-commit.yaml) runs
+the Buildkite bootstrap script on Python 3.9 before running pre-commit on
+Python 3.11. This catches import and rendering errors such as the type
+annotation failure in [build 475](https://buildkite.com/vllm/vllm-gr/builds/475).
+Non-draft PRs run this check regardless of the `ready` label.
+
+To reproduce the check locally, run these commands from the repository root
+in a separate Python 3.9 environment.
+
+```bash
+python -m pip install --only-binary=:all: PyYAML==6.0.3
+python .buildkite/common/scripts/upload_pipeline.py .buildkite/ci-steps.yml
+```
+
+The script prints the rendered YAML without `--upload`. It needs no
+Buildkite credentials or accelerators.
 
 ## Buildkite schema validation
 

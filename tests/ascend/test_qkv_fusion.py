@@ -108,7 +108,10 @@ def test_fused_qkv_one_rec_geometry(dtype: torch.dtype, tokens: int) -> None:
     tolerance = {"atol": 0.05 * tolerance_scale, "rtol": 0.005 * tolerance_scale}
     for actual, native, reference in zip(fused[:2], (q_ref, k_ref), cpu[:2]):
         assert actual.dtype == dtype and actual.shape == native.shape
-        torch.testing.assert_close(actual.float(), native.float(), **tolerance)
+        if dtype == torch.float16:
+            torch.testing.assert_close(actual, native, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(actual.float(), native.float(), **tolerance)
         torch.testing.assert_close(actual.float().cpu(), reference.float(), **tolerance)
     torch.testing.assert_close(fused[2], v, atol=0, rtol=0)
 
@@ -148,10 +151,10 @@ def test_qkv_pattern_matches_observed_npugraph_ex_chain(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tokens = qkv.shape[0]
         q, k, v = qkv.split([2048, 1024, 1024], dim=-1)
-        q_norm = torch.ops.npu.npu_rms_norm.default(q.reshape(tokens, 16, 128), q_weight.detach())[
+        q_norm = torch.ops.npu.npu_rms_norm.default(q.view(tokens, -1, 128), q_weight.detach())[
             0
         ].reshape(tokens, 2048)
-        k_norm = torch.ops.npu.npu_rms_norm.default(k.reshape(tokens, 8, 128), k_weight.detach())[
+        k_norm = torch.ops.npu.npu_rms_norm.default(k.view(tokens, -1, 128), k_weight.detach())[
             0
         ].reshape(tokens, 1024)
         if neox:

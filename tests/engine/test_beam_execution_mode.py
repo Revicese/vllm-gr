@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.helpers.gr_config import test_platform
+from tests.helpers.gr_config import SchedulerConfigStub, test_platform
 from vllm_gr.config import (
     ConstraintConfig,
     GRConfig,
@@ -65,7 +65,7 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
     backend: str,
     override: bool | None,
 ) -> None:
-    from vllm.config import CompilationConfig
+    from vllm.config import CompilationConfig, SchedulerConfig, VllmConfig
     from vllm.config.utils import hash_config
 
     from vllm_gr.engine import arg_utils_gr
@@ -73,12 +73,22 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
     settings = {"combo_kernels": True}
     if override is not None:
         settings["dynamic_scale_rblock"] = override
-    compilation = CompilationConfig(backend=backend, inductor_compile_config=settings)
+
+    def resolve(compilation: CompilationConfig) -> CompilationConfig:
+        # Both cache keys must use the same complete-Prefill scheduler policy.
+        return VllmConfig(
+            scheduler_config=SchedulerConfig.default_factory(
+                max_num_batched_tokens=8192, enable_chunked_prefill=False
+            ),
+            compilation_config=compilation,
+        ).compilation_config
+
+    compilation = resolve(CompilationConfig(backend=backend, inductor_compile_config=settings))
     previous = dict(compilation.inductor_compile_config)
     original_hash = hash_config(compilation)
     config = SimpleNamespace(
         additional_config={},
-        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        scheduler_config=SchedulerConfigStub(async_scheduling=True, max_num_batched_tokens=8192),
         cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
         model_config=SimpleNamespace(is_hybrid=False),
         compilation_config=compilation,
@@ -103,6 +113,7 @@ def test_cuda_compilation_settings_preserve_native_cache_identity(
         backend=backend,
         inductor_compile_config=json.loads(json.dumps(compilation.inductor_compile_config)),
     )
+    restored = resolve(restored)
     assert hash_config(restored) == original_hash
     config.additional_config = {}  # upstream returns a fresh transport on each setup
     arg_utils_gr.create_engine_config(args)
