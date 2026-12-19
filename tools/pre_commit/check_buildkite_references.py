@@ -16,7 +16,7 @@ from typing import Any
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SHELL_OPERATORS = {"&&", "||", ";", "|", "&"}
+SHELL_OPERATORS = {"&&", "||", ";", "|", "|&", "&"}
 PYTEST_OPTIONS_WITH_VALUE = {
     "-c",
     "-k",
@@ -62,6 +62,13 @@ def _commands(step: dict[str, Any]) -> list[str]:
         elif isinstance(value, list):
             commands.extend(item for item in value if isinstance(item, str))
     return commands
+
+
+def _command_tokens(command: str) -> list[str]:
+    """Split shell commands while keeping unquoted operators as separate tokens."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    return list(lexer)
 
 
 def _relative_path(token: str, *, kind: str) -> str | None:
@@ -181,6 +188,11 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
             if function_name != "get_baseline_path":
                 continue
             filename_node = node.args[0] if node.args else None
+            if filename_node is None:
+                filename_node = next(
+                    (keyword.value for keyword in node.keywords if keyword.arg == "filename"),
+                    None,
+                )
             if isinstance(filename_node, ast.Constant) and isinstance(filename_node.value, str):
                 filename = filename_node.value
             elif isinstance(filename_node, ast.Name) and filename_node.id in constants:
@@ -224,7 +236,7 @@ def check_repository(root: Path = REPO_ROOT) -> list[str]:
         for step in _steps(pipeline.get("steps")):
             for command in _commands(step):
                 try:
-                    tokens = shlex.split(command, comments=True)
+                    tokens = _command_tokens(command)
                 except ValueError as error:
                     errors.append(
                         f"{pipeline_file.relative_to(root)}: cannot parse command: {error}"

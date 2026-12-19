@@ -51,8 +51,10 @@ steps:
     steps:
       - command: >-
           pytest tests/missing.py::test_missing
+      - command: pytest tests/test_ok.py; echo done
+      - command: pytest 'tests/test;quoted.py' && echo done
       - commands:
-          - bash tools/missing.sh
+          - python tools/missing.py&& echo done
           - python3 .buildkite/upload.py --upload .buildkite/missing.yml
       - command: pytest tests/test_missing_baseline.py
         artifact_paths: generated/results/*.json
@@ -61,16 +63,20 @@ steps:
     _write(
         tmp_path,
         "tests/test_missing_baseline.py",
-        'get_baseline_path("missing.json")\n',
+        'get_baseline_path(filename="missing.json")\n',
     )
+    _write(tmp_path, "tests/test_ok.py")
+    _write(tmp_path, "tests/test;quoted.py")
 
     errors = check_repository(tmp_path)
 
     assert any("tests/missing.py" in error for error in errors)
-    assert any("tools/missing.sh" in error for error in errors)
+    assert any("tools/missing.py" in error for error in errors)
     assert any(".buildkite/upload.py" in error for error in errors)
     assert any(".buildkite/missing.yml" in error for error in errors)
     assert any("baseline file does not exist" in error for error in errors)
+    assert not any("tests/test_ok.py" in error for error in errors)
+    assert not any("tests/test;quoted.py" in error for error in errors)
     assert not any("generated/results" in error for error in errors)
 
 
@@ -98,7 +104,7 @@ steps:
     _write(
         tmp_path,
         "tests/e2e/test_benchmark.py",
-        'BASELINE_FILENAME = "bench.json"\nget_baseline_path(BASELINE_FILENAME)\n',
+        'get_baseline_path(filename="bench.json")\n',
     )
     _write(tmp_path, "tests/baseline/bench.json", "{}\n")
     _write(tmp_path, "tools/check.sh")
