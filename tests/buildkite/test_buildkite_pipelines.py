@@ -58,7 +58,8 @@ steps:
       - command: pytest tests/test_ok.py; echo done
       - command: pytest 'tests/test;quoted.py' && echo done
       - commands:
-          - python tools/missing.py&& echo done
+          - python -u tools/missing.py&& echo done
+          - bash -e tools/missing.sh
           - python3 .buildkite/upload.py --upload .buildkite/missing.yml
       - command: pytest tests/test_missing_baseline.py
         artifact_paths: generated/results/*.json
@@ -98,8 +99,8 @@ steps:
         steps:
           - command: python -m pytest -m l1 tests/test_example.py::test_example
           - commands:
-              - bash tools/check.sh
-              - python3 .buildkite/upload.py --upload .buildkite/tests.yml
+              - bash -e tools/check.sh
+              - python3 -u .buildkite/upload.py --upload .buildkite/tests.yml
           - command: pytest tests/e2e
             artifact_paths: generated/results/*.json
 """,

@@ -38,6 +38,47 @@ PYTEST_OPTIONS_WITH_VALUE = {
     "--timeout",
 }
 PYTHON_EXECUTABLE = re.compile(r"python(?:3(?:\.\d+)?)?\Z")
+PYTHON_FLAGS_WITHOUT_ARGUMENT = {
+    "-b",
+    "-B",
+    "-d",
+    "-E",
+    "-h",
+    "-i",
+    "-I",
+    "-O",
+    "-OO",
+    "-P",
+    "-q",
+    "-s",
+    "-S",
+    "-u",
+    "-v",
+    "-V",
+}
+PYTHON_FLAGS_WITH_ARGUMENT = {"-W", "-X", "--check-hash-based-pycs"}
+SHELL_FLAGS_WITHOUT_ARGUMENT = {
+    "-C",
+    "-E",
+    "-T",
+    "-e",
+    "-f",
+    "-h",
+    "-l",
+    "-n",
+    "-p",
+    "-t",
+    "-u",
+    "-v",
+    "-x",
+    "--login",
+    "--noediting",
+    "--noprofile",
+    "--norc",
+    "--posix",
+    "--restricted",
+    "--verbose",
+}
 
 
 def _steps(value: object) -> list[dict[str, Any]]:
@@ -128,18 +169,53 @@ def _pytest_targets(tokens: list[str]) -> list[str]:
     return targets
 
 
+def _script_target(tokens: list[str], index: int, *, shell: bool) -> str | None:
+    index += 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            index += 1
+            break
+        if not token.startswith("-"):
+            break
+        if shell:
+            if token == "-c" or token.startswith("-c"):
+                return None
+            if token in {"-o", "+o"}:
+                index += 2
+                continue
+            if token in SHELL_FLAGS_WITHOUT_ARGUMENT:
+                index += 1
+                continue
+            return None
+        if token in {"-c", "-m"} or token.startswith(("-c", "-m")):
+            return None
+        if token in PYTHON_FLAGS_WITHOUT_ARGUMENT:
+            index += 1
+            continue
+        if token in PYTHON_FLAGS_WITH_ARGUMENT:
+            index += 2
+            continue
+        if token.startswith(("-W", "-X")):
+            index += 1
+            continue
+        return None
+    if index >= len(tokens) or tokens[index] in SHELL_OPERATORS:
+        return None
+    return tokens[index]
+
+
 def _script_targets(tokens: list[str]) -> list[str]:
     targets: list[str] = []
-    for index, token in enumerate(tokens[:-1]):
-        next_token = tokens[index + 1]
+    for index, token in enumerate(tokens):
         if token in {"bash", "sh"}:
-            if not next_token.startswith("-"):
-                targets.append(next_token)
+            target = _script_target(tokens, index, shell=True)
         elif PYTHON_EXECUTABLE.fullmatch(token):
-            if next_token == "-m" or next_token == "-c" or next_token.startswith("-"):
-                continue
-            if next_token.endswith(".py"):
-                targets.append(next_token)
+            target = _script_target(tokens, index, shell=False)
+        else:
+            continue
+        if target is not None and target.endswith((".py", ".sh", ".bash")):
+            targets.append(target)
     return targets
 
 
