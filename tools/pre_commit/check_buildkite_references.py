@@ -114,7 +114,7 @@ def _command_tokens(command: str) -> list[str]:
 
 def _relative_path(token: str, *, kind: str) -> str | None:
     """Normalize a recognized repository path token, excluding shell expressions."""
-    token = token.split("::", 1)[0]
+    token = token.split("::", 1)[0].rstrip("),;")
     if token.startswith("./"):
         token = token[2:]
     if not token or any(marker in token for marker in ("$", "`", "*", "?", "[")):
@@ -219,6 +219,24 @@ def _script_targets(tokens: list[str]) -> list[str]:
     return targets
 
 
+def _shell_test_targets(tokens: list[str]) -> list[str]:
+    targets: list[str] = []
+    for token in tokens:
+        if token.startswith("--ignore="):
+            candidate = token.partition("=")[2]
+        elif token.startswith(("tests/", "./tests/")):
+            candidate = token
+        else:
+            marker = token.find("tests/")
+            if marker < 0 or not token[:marker].endswith("=("):
+                continue
+            candidate = token[marker:]
+        candidate = candidate.rstrip("),;")
+        if candidate.startswith(("tests/", "./tests/")):
+            targets.append(candidate)
+    return targets
+
+
 def _upload_targets(tokens: list[str]) -> list[str]:
     targets: list[str] = []
     for index, token in enumerate(tokens):
@@ -248,44 +266,65 @@ def _string_constants(tree: ast.Module) -> dict[str, str]:
     return constants
 
 
-def _imported_string_constants(tree: ast.Module, root: Path) -> dict[str, dict[str, str]]:
-    imported_modules: dict[str, str] = {}
+def _module_source_path(root: Path, module_name: str) -> Path | None:
+    if not all(part.isidentifier() for part in module_name.split(".")):
+        return None
+    module_base = root.joinpath(*module_name.split("."))
+    module_file = module_base.with_suffix(".py")
+    if module_file.is_file():
+        return module_file
+    package_init = module_base / "__init__.py"
+    if package_init.is_file():
+        return package_init
+    return None
+
+
+def _module_string_constants(root: Path, module_name: str) -> dict[str, str]:
+    module_path = _module_source_path(root, module_name)
+    if module_path is None:
+        return {}
+    try:
+        module_tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+    except (OSError, SyntaxError, UnicodeError):
+        return {}
+    return _string_constants(module_tree)
+
+
+def _imported_string_constants(
+    tree: ast.Module, root: Path
+) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    imported_modules: dict[str, dict[str, str]] = {}
+    imported_values: dict[str, str] = {}
     for statement in tree.body:
         if isinstance(statement, ast.ImportFrom) and statement.level == 0 and statement.module:
             for alias in statement.names:
                 local_name = alias.asname or alias.name
-                imported_modules[local_name] = f"{statement.module}.{alias.name}"
+                parent_constants = _module_string_constants(root, statement.module)
+                if alias.name in parent_constants:
+                    imported_values[local_name] = parent_constants[alias.name]
+                    continue
+                child_module_name = f"{statement.module}.{alias.name}"
+                if _module_source_path(root, child_module_name) is not None:
+                    imported_modules[local_name] = _module_string_constants(root, child_module_name)
         elif isinstance(statement, ast.Import):
             for alias in statement.names:
                 local_name = alias.asname or alias.name.split(".", 1)[0]
-                imported_modules[local_name] = alias.name
-
-    results: dict[str, dict[str, str]] = {}
-    for local_name, module_name in imported_modules.items():
-        if not all(part.isidentifier() for part in module_name.split(".")):
-            continue
-        module_path = root.joinpath(*module_name.split(".")).with_suffix(".py")
-        if not module_path.is_file():
-            continue
-        try:
-            module_tree = ast.parse(
-                module_path.read_text(encoding="utf-8"), filename=str(module_path)
-            )
-        except (OSError, SyntaxError, UnicodeError):
-            continue
-        results[local_name] = _string_constants(module_tree)
-    return results
+                module_constants = _module_string_constants(root, alias.name)
+                if module_constants:
+                    imported_modules[local_name] = module_constants
+    return imported_modules, imported_values
 
 
 def _resolve_baseline_filename(
     expression: ast.expr,
     constants: dict[str, str],
     imported_constants: dict[str, dict[str, str]],
+    imported_values: dict[str, str],
 ) -> str | None:
     if isinstance(expression, ast.Constant) and isinstance(expression.value, str):
         return expression.value
     if isinstance(expression, ast.Name):
-        return constants.get(expression.id)
+        return constants.get(expression.id, imported_values.get(expression.id))
     if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Name):
         return imported_constants.get(expression.value.id, {}).get(expression.attr)
     return None
@@ -302,7 +341,7 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
             )
             continue
         constants = _string_constants(tree)
-        imported_constants = _imported_string_constants(tree, root)
+        imported_constants, imported_values = _imported_string_constants(tree, root)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -319,7 +358,9 @@ def _baseline_references(test_files: set[Path], root: Path, errors: list[str]) -
                     None,
                 )
             filename = (
-                _resolve_baseline_filename(filename_node, constants, imported_constants)
+                _resolve_baseline_filename(
+                    filename_node, constants, imported_constants, imported_values
+                )
                 if filename_node is not None
                 else None
             )
@@ -349,6 +390,22 @@ def check_repository(root: Path = REPO_ROOT) -> list[str]:
     )
     errors: list[str] = []
     test_files: set[Path] = set()
+    shell_scripts: set[Path] = set()
+
+    def check_test_target(token: str, source: Path) -> None:
+        target = _check_path(root, token, source, errors, kind="test")
+        if target is None:
+            return
+        if target.is_file() and target.suffix == ".py":
+            test_files.add(target)
+        elif target.is_dir():
+            test_files.update(target.rglob("*.py"))
+
+    def check_script_target(token: str, source: Path) -> None:
+        target = _check_path(root, token, source, errors, kind="script")
+        if target is not None and target.suffix in {".sh", ".bash"}:
+            shell_scripts.add(target)
+
     for pipeline_file in pipeline_files:
         try:
             pipeline = yaml.safe_load(pipeline_file.read_text(encoding="utf-8"))
@@ -369,23 +426,28 @@ def check_repository(root: Path = REPO_ROOT) -> list[str]:
                     )
                     continue
                 for token in _script_targets(tokens):
-                    _check_path(root, token, pipeline_file.relative_to(root), errors, kind="script")
+                    check_script_target(token, pipeline_file.relative_to(root))
                 for token in _upload_targets(tokens):
                     _check_path(root, token, pipeline_file.relative_to(root), errors, kind="upload")
                 for token in _pytest_targets(tokens):
-                    target = _check_path(
-                        root,
-                        token,
-                        pipeline_file.relative_to(root),
-                        errors,
-                        kind="test",
-                    )
-                    if target is None:
-                        continue
-                    if target.is_file() and target.suffix == ".py":
-                        test_files.add(target)
-                    elif target.is_dir():
-                        test_files.update(target.rglob("*.py"))
+                    check_test_target(token, pipeline_file.relative_to(root))
+
+    visited_shell_scripts: set[Path] = set()
+    while shell_scripts:
+        script_path = shell_scripts.pop()
+        if script_path in visited_shell_scripts:
+            continue
+        visited_shell_scripts.add(script_path)
+        try:
+            tokens = _command_tokens(script_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as error:
+            errors.append(f"{script_path.relative_to(root)}: cannot inspect shell script: {error}")
+            continue
+        source = script_path.relative_to(root)
+        for token in _script_targets(tokens):
+            check_script_target(token, source)
+        for token in _pytest_targets(tokens) + _shell_test_targets(tokens):
+            check_test_target(token, source)
     _baseline_references(test_files, root, errors)
     return errors
 

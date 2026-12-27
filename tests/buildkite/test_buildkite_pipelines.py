@@ -113,16 +113,51 @@ steps:
         tmp_path,
         "tests/e2e/test_benchmark.py",
         "from tests.e2e import baseline_source as gate\n"
+        "from tests.e2e.baseline_source import BASELINE as imported_baseline\n"
+        "from tests.e2e.baseline_source import MISSING as missing_baseline\n"
         'get_baseline_path(filename="bench.json")\n'
-        "get_baseline_path(gate.BASELINE)\n",
+        "get_baseline_path(gate.BASELINE)\n"
+        "get_baseline_path(imported_baseline)\n"
+        "get_baseline_path(missing_baseline)\n",
     )
-    _write(tmp_path, "tests/e2e/baseline_source.py", 'BASELINE = "bench.json"\n')
+    _write(
+        tmp_path,
+        "tests/e2e/baseline_source.py",
+        'BASELINE = "bench.json"\nMISSING = "missing.json"\n',
+    )
     _write(tmp_path, "tests/baseline/bench.json", "{}\n")
     _write(tmp_path, "tools/check.sh")
     _write(tmp_path, ".buildkite/upload.py")
     _write(tmp_path, ".buildkite/tests.yml", "steps: []\n")
 
-    assert check_repository(tmp_path) == []
+    errors = check_repository(tmp_path)
+    assert len(errors) == 1
+    assert "missing.json" in errors[0]
+
+
+def test_buildkite_reference_check_finds_targets_in_shell_runners(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        ".buildkite/test-npu-nightly.yml",
+        "steps:\n  - command: bash tools/ci/run_native_npu_tests.sh nightly\n",
+    )
+    _write(
+        tmp_path,
+        "tools/ci/run_native_npu_tests.sh",
+        "e2e=(tests/e2e/test_npu_dynamic_beam_st.py tests/e2e/test_onerec_v1_npu_e2e.py)\n"
+        "exec bash tools/ci/run_npu_wheel_tests.sh -v\n",
+    )
+    _write(
+        tmp_path,
+        "tools/ci/run_npu_wheel_tests.sh",
+        "python3 -m pytest tests/e2e/test_missing_from_nested_runner.py\n",
+    )
+
+    errors = check_repository(tmp_path)
+
+    assert any("test_npu_dynamic_beam_st.py" in error for error in errors)
+    assert any("test_onerec_v1_npu_e2e.py" in error for error in errors)
+    assert any("test_missing_from_nested_runner.py" in error for error in errors)
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
